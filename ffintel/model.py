@@ -673,7 +673,9 @@ def handcuffs(df: pd.DataFrame, fill_ins: list | None = None, chart: pd.DataFram
         if h.tpg < 1 and h.proj_ppg < 3 and dc != h.player_id:
             continue  # no real backup identified
         healthy = max(float(s1.ros_games or 0), 0.0)
-        out_games = float(s1.exp_missed or 0) + RB1_MISS_RATE * healthy
+        # games the starter is already expected to miss are in the weekly points (see
+        # handcuff_weeks); the insurance value here is only for absences nobody knows about yet
+        out_games = RB1_MISS_RATE * healthy
         s1_rate = float(s1.proj_ppg_healthy_qb if pd.notna(s1.get("proj_ppg_healthy_qb")) else s1.proj_ppg)
         cont = max(float(h.proj_ppg), HANDCUFF_SHARE * s1_rate)
         i = df.index[df.player_id == h.player_id][0]
@@ -722,26 +724,63 @@ def weekly_points(df: pd.DataFrame, rem: dict, plan_week: int, last_week: int) -
     df = df.copy()
     weeks = list(range(plan_week, last_week + 1))
     sched = rem.get("weeks", {})
-    pts, mkt = [], []
+    pts, mkt, full = [], [], []
     for r in df.itertuples(index=False):
         plays = set(sched.get(r.team, [])) if isinstance(r.team, str) else set()
         rate = float(r.proj_ppg or 0)
         missed = float(r.exp_missed or 0) if pd.notna(r.exp_missed) else 0.0
-        v, k = [], 0
+        v, f, k = [], [], 0
         for w in weeks:
             if w not in plays:
                 v.append(0.0)
+                f.append(0.0)
                 continue
             if k == 0 and w == plan_week:
-                v.append(float(r.week_proj or 0) if pd.notna(r.week_proj) else 0.0)
+                wp = float(r.week_proj or 0) if pd.notna(r.week_proj) else 0.0
+                pp = float(r.play_prob) if pd.notna(r.play_prob) else 1.0
+                v.append(wp)
+                f.append(wp / pp if pp > 0.05 else rate)  # what he scores IF he plays
             else:
                 v.append(rate * (1 - min(max(missed - k, 0.0), 1.0)))
+                f.append(rate)
             k += 1
         tot = sum(v)
         m = r.market_ros_points if pd.notna(r.market_ros_points) else r.ros_points
         scale = (float(m) / tot) if tot > 0 and pd.notna(m) else 1.0
         pts.append([round(x, 2) for x in v])
         mkt.append([round(x * scale, 2) for x in v])
+        full.append([round(x, 2) for x in f])
+    df["wk_pts"], df["wk_mkt"], df["wk_full"] = pts, mkt, full
+    return handcuff_weeks(df)
+
+
+def handcuff_weeks(df: pd.DataFrame) -> pd.DataFrame:
+    """For every week the starting RB is expected to miss, his backup gets the fill-in role:
+    75% of the starter's points (2023-25 backups produced 70-87% when the starter sat), or his
+    own projection if that's higher, weighted by the chance the starter sits that week. This
+    week's version is already in next week's projection (next man up); this carries it through
+    an IR stint, so a backup isn't projected as a backup for weeks he'll be starting."""
+    if "hc_of" not in df:
+        return df
+    by_id = {r.player_id: r for r in df.itertuples(index=False)}
+    pts, mkt = list(df.wk_pts), list(df.wk_mkt)
+    for i, r in enumerate(df.itertuples(index=False)):
+        s = by_id.get(r.hc_of) if isinstance(r.hc_of, str) else None
+        if s is None:
+            continue
+        v, m = list(r.wk_pts), list(r.wk_mkt)
+        for w in range(1, len(v)):
+            if w >= len(s.wk_full) or s.wk_full[w] <= 0 or r.wk_full[w] <= 0:
+                continue  # either one on bye
+            miss = 1 - s.wk_pts[w] / s.wk_full[w]
+            fill = HANDCUFF_SHARE * s.wk_full[w]
+            if miss > 0.01 and fill > v[w]:
+                add = miss * (fill - r.wk_full[w])
+                if add > 0:
+                    ratio = m[w] / v[w] if v[w] > 0 else 1.0
+                    v[w] = round(v[w] + add, 2)
+                    m[w] = round(m[w] + add * ratio, 2)
+        pts[i], mkt[i] = v, m
     df["wk_pts"], df["wk_mkt"] = pts, mkt
     return df
 

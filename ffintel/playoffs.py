@@ -6,8 +6,18 @@ byes, injuries, quarterback changes, the Vegas total when a line is posted, and 
 defenses and kickers the opponent they face that week. Each simulated week draws every
 starter's score around his projection with the spread real players show (2022-25, by
 position and scoring level), so a lineup full of boom-or-bust players is riskier than a
-steady one. A team-level factor is drawn once per simulated season (sd 7%) for what no
-projection knows yet: future injuries, breakouts, role changes.
+steady one.
+
+Injuries are played out game by game, not averaged. A player listed this week plays or
+sits (a 75% Questionable player sits in a quarter of the simulations, full points or zero),
+a known injury keeps him out for its expected length (drawn per simulation, so "out 2-3
+games" is sometimes 2 and sometimes 3), and from the following week on any player can get
+hurt: measured on 2023-25 fantasy starters, about 5.7% of games start a new absence, lasting
+2.4 games on average (3.3 for quarterbacks), half of them a single game. Each simulated week
+every manager starts his best AVAILABLE lineup, so the bench covers injuries and byes, and
+when a starting running back sits his backup gets the fill-in role (75% of the starter's
+points). A smaller team-level factor (sd 5%) covers what else no projection knows yet:
+breakouts, slumps, role changes.
 
 Weeks already played count as they finished; a week in progress uses ESPN's live score and
 live projection. Then standings are built the way ESPN seeds your league: record first,
@@ -26,7 +36,11 @@ FITS = {"QB": {"QB"}, "RB": {"RB"}, "WR": {"WR"}, "TE": {"TE"}, "FLEX": {"RB", "
 # (fit on every 2023-25 player-season with 8+ games, half-PPR)
 SD_FIT = {"QB": (6.60, 0.063), "RB": (3.37, 0.299), "WR": (2.76, 0.372), "TE": (1.74, 0.473)}
 UNIT_SD = {"D/ST": 5.5, "K": 4.8}
-TEAM_SD = 0.07     # season-long uncertainty in each team's level
+TEAM_SD = 0.05     # season-long uncertainty in each team's level (injuries are simulated separately)
+# new injuries per game played, and their average length in games (2023-25 fantasy starters)
+HAZARD = {"QB": 0.059, "RB": 0.053, "WR": 0.060, "TE": 0.057}
+DURATION = {"QB": 3.3, "RB": 2.4, "WR": 2.5, "TE": 2.4}
+HANDCUFF_SHARE = 0.75
 SIMS = 20000
 
 
@@ -35,6 +49,43 @@ def player_sd(pos, mean, scale=1.0):
         return UNIT_SD[pos] * scale if mean > 0 else 0.0
     a, b = SD_FIT.get(pos, (3.0, 0.35))
     return a + b * mean if mean > 0 else 0.0
+
+
+def availability(r, sims, rng):
+    """(sims x weeks) True where he's available, for one player."""
+    full = r.get("full") or r["wk"]
+    W = len(full)
+    A = np.ones((sims, W), bool)
+    if r["pos"] not in HAZARD:
+        return A  # defenses and kickers always "play"
+    pp = r.get("play")
+    pp = 1.0 if pp is None or pp != pp else float(pp)
+    e = r.get("exp")
+    e = 0.0 if e is None or e != e else float(e)
+    remaining = np.zeros(sims)
+    p_out = 1 - pp if pp < 0.99 else min(e, 1.0)
+    if p_out > 0.005:
+        if e >= 50:  # season-ending
+            length = np.full(sims, 1e9)
+        else:
+            cond = max(e / p_out, 1.0)  # games out, given he misses the first one
+            base = math.floor(cond)
+            length = base + (rng.random(sims) < cond - base)
+        remaining = np.where(rng.random(sims) < p_out, length, 0.0)
+    haz, dur = HAZARD[r["pos"]], DURATION[r["pos"]]
+    k = 0
+    for w in range(W):
+        if full[w] <= 0:
+            continue  # bye
+        out = remaining > 0
+        if k > 0:  # new injuries from his next game on
+            new = ~out & (rng.random(sims) < haz)
+            remaining = np.where(new, rng.geometric(1 / dur, sims), remaining)
+            out = out | new
+        A[:, w] = ~out
+        remaining = np.where(out, remaining - 1, remaining)
+        k += 1
+    return A
 
 
 def best_lineup(rows, slots, w):
@@ -71,8 +122,12 @@ def _seed(wins, pf, team_ids, n_playoff, divisions, h2h_rule):
     return order
 
 
-def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed: int = 11) -> dict:
-    """rows_by_team: team_id -> [{"id", "pos", "wk": [points for plan_week, plan_week+1, ...], "scale"}]."""
+def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed: int = 11,
+             extra: dict | None = None) -> dict:
+    """rows_by_team: team_id -> [{"id", "pos", "wk": expected points per week (plan_week on),
+    "full": points if he plays, "play": chance to play this week, "exp": expected games missed,
+    "hc_of": the starter he backs up, "scale"}]. extra: id -> same, for starters whose
+    backups are rostered but who aren't on any roster themselves."""
     rng = np.random.default_rng(seed)
     teams = sorted(league.teams)
     idx = {t: i for i, t in enumerate(teams)}
@@ -98,6 +153,60 @@ def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed:
             lineups[(t, w)] = st
     # season-long level of each team, one draw per simulated season
     level = np.exp(rng.normal(0, TEAM_SD, size=(sims, T)) - TEAM_SD ** 2 / 2)
+    # who is available in every simulated week (shared across teams: one Jefferson injury
+    # hits his owner and helps whoever rosters his backup)
+    info = {r["id"]: r for t in teams for r in rows_by_team.get(t, [])}
+    for r in list(info.values()):
+        hs_ = r.get("hc_of")
+        if hs_ and hs_ not in info and extra and hs_ in extra:
+            info[hs_] = extra[hs_]
+    avail = {pid: availability(r, sims, rng) for pid, r in info.items()}
+    ar = np.arange(sims)
+    cache = {}
+
+    def team_scores(t, wi):
+        """Simulated score of team t in week index wi: best available lineup, realized points."""
+        if (t, wi) in cache:
+            return cache[(t, wi)]
+        rows = rows_by_team.get(t, [])
+        n = len(rows)
+        E, R = np.zeros((sims, n)), np.zeros((sims, n))
+        for j, r in enumerate(rows):
+            full = r.get("full") or r["wk"]
+            f = full[wi] if wi < len(full) else 0.0
+            if f <= 0:
+                continue
+            a = avail[r["id"]][:, wi]
+            mean = np.full(sims, float(f))
+            st = r.get("hc_of")
+            if st and st in avail:
+                sf = info[st].get("full") or info[st]["wk"]
+                sfw = sf[wi] if wi < len(sf) else 0.0
+                if sfw > 0 and HANDCUFF_SHARE * sfw > f:
+                    mean = np.where(avail[st][:, wi], f, HANDCUFF_SHARE * sfw)  # the starter sits: he starts
+            if r["pos"] in UNIT_SD:
+                sd = UNIT_SD[r["pos"]] * (r.get("scale") or 1.0)
+            else:
+                a0, b0 = SD_FIT.get(r["pos"], (3.0, 0.35))
+                sd = a0 + b0 * mean
+            E[:, j] = mean * a
+            R[:, j] = a * rng.normal(mean, sd)
+        pos = [r["pos"] for r in rows]
+        used = np.zeros((sims, n), bool)
+        total = np.zeros(sims)
+        for slot in SLOT_ORDER:
+            elig = np.array([p in FITS[slot] for p in pos], bool)
+            for _ in range(int(slots.get(slot, 0) or 0)):
+                if not elig.any():
+                    break
+                cand = np.where(elig[None, :] & ~used, E, -np.inf)
+                j = cand.argmax(1)
+                ok = cand[ar, j] > -np.inf
+                total += np.where(ok, R[ar, j], 0.0)
+                used[ar[ok], j[ok]] = True
+        cache[(t, wi)] = total
+        return total
+
     wins, pf = np.tile(wins0, (sims, 1)), np.tile(pf0, (sims, 1))
     game_info = []
     for m in games:
@@ -108,13 +217,11 @@ def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed:
             (hc, hp), (ac, ap) = live["home"], live["away"]
             sh, sa = max(2.0, 0.45 * max(hp - hc, 0)), max(2.0, 0.45 * max(ap - ac, 0))
             hs, as_ = rng.normal(hp, sh, sims), rng.normal(ap, sa, sims)
-            mh, vh, ma, va = hp, sh ** 2, ap, sa ** 2
         else:
-            pw = max(w, plan_week)  # a week in progress without live data: next week's lineup stands in
-            mh, vh = proj.get((m["home"], pw), (0.0, 0.0))
-            ma, va = proj.get((m["away"], pw), (0.0, 0.0))
-            hs = rng.normal(mh * level[:, h], math.sqrt(vh))
-            as_ = rng.normal(ma * level[:, a], math.sqrt(va))
+            wi = max(w, plan_week) - plan_week  # a week in progress without live data: next week stands in
+            hs = team_scores(m["home"], wi) * level[:, h]
+            as_ = team_scores(m["away"], wi) * level[:, a]
+        mh, vh, ma, va = float(hs.mean()), float(hs.var()), float(as_.mean()), float(as_.var())
         hw = (hs > as_).astype(float) + 0.5 * (hs == as_)
         wins[:, h] += hw
         wins[:, a] += 1 - hw

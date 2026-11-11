@@ -255,16 +255,27 @@ def main():
     # ---- playoff odds: simulate the rest of the regular season
     if out["league"] and league and league.schedule:
         log("Simulating the rest of the season")
-        by_id = {r["player_id"]: r for r in df[["player_id", "position", "wk_pts", "scale"]].to_dict("records")
+        cols = ["player_id", "position", "wk_pts", "wk_full", "scale", "play_prob", "exp_missed", "hc_of"]
+        by_id = {r["player_id"]: r for r in df[[c for c in cols if c in df]].to_dict("records")
                  if isinstance(r.get("wk_pts"), list)}
-        rows_by_team = {}
-        for tid, entries in league.rosters.items():
-            rows_by_team[tid] = [{"id": e["player_id"], "pos": by_id[e["player_id"]]["position"],
-                                  "wk": by_id[e["player_id"]]["wk_pts"],
-                                  "scale": by_id[e["player_id"]].get("scale") if pd.notna(by_id[e["player_id"]].get("scale")) else 1.0}
-                                 for e in entries if e.get("player_id") in by_id]
+
+        def sim_row(pid):
+            r = by_id[pid]
+            num = lambda v, d: float(v) if v is not None and pd.notna(v) else d
+            full = r.get("wk_full") if isinstance(r.get("wk_full"), list) else r["wk_pts"]
+            return {"id": pid, "pos": r["position"], "wk": r["wk_pts"], "full": full,
+                    "play": num(r.get("play_prob"), 1.0), "exp": num(r.get("exp_missed"), 0.0),
+                    "hc_of": r.get("hc_of") if isinstance(r.get("hc_of"), str) else None,
+                    "scale": num(r.get("scale"), 1.0)}
+        rows_by_team = {tid: [sim_row(e["player_id"]) for e in entries if e.get("player_id") in by_id]
+                        for tid, entries in league.rosters.items()}
+        extra = {}
+        for rows in rows_by_team.values():
+            for r in rows:
+                if r["hc_of"] and r["hc_of"] in by_id:
+                    extra[r["hc_of"]] = sim_row(r["hc_of"])
         try:
-            out["league"]["playoffs"] = playoffs.simulate(league, rows_by_team, plan_week)
+            out["league"]["playoffs"] = playoffs.simulate(league, rows_by_team, plan_week, extra=extra)
             out["league"]["standings"] = {str(t): r for t, r in league.records.items()}
             out["league"]["divisions"] = {str(t): league.division_names.get(d, f"Division {d}") for t, d in league.divisions.items()}
             out["league"]["rosters"] = {str(tid): [{"player_id": e["player_id"], "name": e["name"], "pos": e["pos"], "slot": e["slot"],
