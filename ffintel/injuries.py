@@ -286,6 +286,7 @@ def in_game(pbp: pd.DataFrame, players: pd.DataFrame, season: int, skill: set):
     def ident(team, num, name):
         return idx.get((team, name)) or idx.get((team, int(num)))
 
+    usage = _season_usage(p)
     for gid, g in p.groupby("game_id", sort=False):
         descs = g.desc.fillna("").tolist()
         play_ids = g.play_id.tolist()
@@ -317,7 +318,7 @@ def in_game(pbp: pd.DataFrame, players: pd.DataFrame, season: int, skill: set):
                                           + (f"; {remaining} plays left without him" if remaining else "")
                                           + ". Severity unknown until the next injury report.",
                                           "Play-by-play", gdate, week, p_miss=0.5))
-                    fills.extend(_fill_in(g.iloc[i + 1:], pid, team, players))
+                    fills.extend(_fill_in(g.iloc[:i + 1], g.iloc[i + 1:], pid, team, players, usage, week))
     # keep only each player's latest game signal
     latest = {}
     for s in signals:
@@ -326,33 +327,69 @@ def in_game(pbp: pd.DataFrame, players: pd.DataFrame, season: int, skill: set):
     return list(latest.values()), short, fills
 
 
-def _fill_in(after: pd.DataFrame, injured_id, team, players):
-    """Who took the injured player's work for the rest of that game."""
-    pos = players.set_index("gsis_id").position.get(injured_id)
-    if after.empty or pos is None:
-        return []
-    a = after[after.posteam == team]
-    if pos == "QB":
-        col = "passer_player_id"
-    elif pos == "RB":
-        col = "rusher_player_id"
-    else:
-        col = "receiver_player_id"
-    if col not in a or a[col].dropna().empty:
-        return []
+USAGE_COL = {"QB": "passer_player_id", "RB": "rusher_player_id", "WR": "receiver_player_id", "TE": "receiver_player_id"}
+
+
+def _season_usage(p: pd.DataFrame) -> dict:
+    """Each player's share of his team's pass attempts / carries / targets this season."""
+    out = {}
+    for col in set(USAGE_COL.values()):
+        if col not in p:
+            continue
+        x = p.dropna(subset=[col])
+        tot = x.groupby("posteam").size()
+        per = x.groupby(["posteam", col]).size()
+        for (team, pid), n in per.items():
+            out[(col, pid)] = max(out.get((col, pid), 0), n / tot[team])
+    return out
+
+
+def _fill_in(before: pd.DataFrame, after: pd.DataFrame, injured_id, team, players, usage, week):
+    """Who took over the injured player's work for the rest of that game, if anyone clearly did.
+
+    A replacement must (1) replace someone who had a real offensive role (not a kick returner
+    or a fourth receiver), (2) have a bigger share of the work after the injury than he had
+    before it in the same game, and (3) be a smaller part of the offense than the player he
+    replaced over the season. Otherwise the top remaining receiver (often the team's WR1, who
+    was playing all along) would be credited as the "replacement" for a WR3.
+    """
     ppos = players.set_index("gsis_id").position
-    counts = a[col].dropna().value_counts()
-    counts = counts[[ppos.get(i) == pos for i in counts.index]]
-    counts = counts[counts.index != injured_id]
-    if counts.empty:
+    pos = ppos.get(injured_id)
+    if after.empty or pos not in USAGE_COL:
         return []
-    top = counts.index[0]
-    if pos != "QB" and (counts.iloc[0] < 5 or counts.iloc[0] / counts.sum() < 0.4):
-        return []  # no clear replacement
+    col = USAGE_COL[pos]
+    if col not in after:
+        return []
+    inj_role = usage.get((col, injured_id), 0.0)
+    min_role = {"QB": 0.3, "RB": 0.2, "WR": 0.1, "TE": 0.08}[pos]
+    if inj_role < min_role:
+        return []  # he wasn't a real part of the offense: nobody "replaces" him
+    a = after[(after.posteam == team)][col].dropna()
+    b = before[(before.posteam == team)][col].dropna()
+    a = a[[ppos.get(i) == pos and i != injured_id for i in a]]
+    if a.empty:
+        return []
+    after_share = a.value_counts() / max(len(a), 1)
+    b = b[[ppos.get(i) == pos for i in b]]
+    before_share = (b.value_counts() / len(b)) if len(b) else pd.Series(dtype=float)
     names = players.set_index("gsis_id").display_name
+    best = None
+    for cand, sh in after_share.items():
+        n = int((a == cand).sum())
+        jump = sh - float(before_share.get(cand, 0.0))
+        if pos == "QB":
+            ok = n >= 3  # a different passer is the replacement
+        else:
+            ok = n >= (5 if pos == "RB" else 4) and sh >= 0.3 and jump >= 0.15 \
+                and usage.get((col, cand), 0.0) < inj_role
+        if ok and (best is None or sh > best[1]):
+            best = (cand, sh, n)
+    if best is None:
+        return []
+    cand, sh, n = best
     return [{"injured_id": injured_id, "injured": names.get(injured_id, ""), "team": team,
-             "fill_in_id": top, "fill_in": names.get(top, ""), "position": pos,
-             "plays": int(counts.iloc[0]), "share": round(float(counts.iloc[0] / counts.sum()), 2)}]
+             "fill_in_id": cand, "fill_in": names.get(cand, ""), "position": pos, "week": week,
+             "plays": n, "share": round(float(sh), 2)}]
 
 
 def early_exits(pbp: pd.DataFrame, cur: pd.DataFrame, already: set) -> list[Signal]:

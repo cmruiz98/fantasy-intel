@@ -43,6 +43,10 @@ class League:
     records: dict = field(default_factory=dict)      # team_id -> {"w", "l", "t", "pf", "pa"}
     current_period: int = 1
     units: dict = field(default_factory=dict)        # D/ST and K weekly points in your league's scoring
+    # history for the power rankings: who started and scored each week, trades and pickups
+    boxscores: dict = field(default_factory=dict)    # week -> team_id -> [{"player_id","name","pos","slot","starter","pts"}]
+    transactions: list = field(default_factory=list) # [{"week","type","items":[{"player_id","name","kind","from","to"}]}]
+    draft_team: dict = field(default_factory=dict)   # gsis_id -> team that drafted him
     mock: bool = False
     error: str = ""
 
@@ -146,6 +150,16 @@ def fetch(players: pd.DataFrame, ids: pd.DataFrame | None, season: int, week: in
         league.division_names = {int(d.get("id", 0)): d.get("name", f"Division {d.get('id')}") for d in divs}
     league.current_period = int((data.get("status") or {}).get("currentMatchupPeriod") or 1)
     league.schedule = parse_schedule(data.get("schedule") or [])
+    done = [m["week"] for m in league.schedule if m["winner"] != "UNDECIDED"]
+    last_done = max(done) if done else 0
+    try:
+        _history(s, url, league, idmap, last_done)
+    except Exception as ex:
+        league.error = (league.error + " " if league.error else "") + f"ESPN box scores unavailable: {ex}"
+    try:
+        _transactions(s, url, league, idmap, last_done)
+    except Exception as ex:
+        league.error = (league.error + " " if league.error else "") + f"ESPN transactions unavailable: {ex}"
     try:
         _units(s, url, league, idmap, season)
     except Exception as ex:
@@ -160,9 +174,95 @@ def fetch(players: pd.DataFrame, ids: pd.DataFrame | None, season: int, week: in
             gid = idmap.get(int(pick.get("playerId", 0)))
             if gid:
                 league.drafted[gid] = int(pick.get("overallPickNumber", 0))
+                if pick.get("teamId") is not None:
+                    league.draft_team[gid] = int(pick["teamId"])
     except Exception:
         pass  # older leagues or keeper formats may not expose the draft
     return league
+
+
+ESPN_POS = {1: "QB", 2: "RB", 3: "WR", 4: "TE", 5: "K", 16: "D/ST"}
+BENCH_SLOTS = {20, 21}  # bench, injured reserve
+
+
+def _pid(pl: dict, idmap: dict):
+    eid = int(pl.get("id", 0) or 0)
+    if pl.get("defaultPositionId") == 16 or eid < 0:
+        team = dstk.ESPN_PRO_TEAM.get(int(pl.get("proTeamId") or -(eid + 16000)))
+        return dstk.dst_id(team) if team else None
+    return idmap.get(eid)
+
+
+def parse_boxscore(data: dict, week: int, idmap: dict) -> dict:
+    """team_id -> every rostered player's points that week and whether he started."""
+    out = {}
+    for m in data.get("schedule", []) or []:
+        if int(m.get("matchupPeriodId") or 0) != week:
+            continue
+        for side in ("home", "away"):
+            t = m.get(side) or {}
+            if not t.get("teamId"):
+                continue
+            roster = (t.get("rosterForCurrentScoringPeriod") or t.get("rosterForMatchupPeriod") or {}).get("entries", [])
+            rows = []
+            for e in roster:
+                ppe = e.get("playerPoolEntry") or {}
+                pl = ppe.get("player") or {}
+                pts = ppe.get("appliedStatTotal")
+                if pts is None:  # fall back to the player's actual stats for that week
+                    pts = sum(float(x.get("appliedTotal") or 0) for x in pl.get("stats", [])
+                              if x.get("statSourceId") == 0 and x.get("scoringPeriodId") == week)
+                slot = int(e.get("lineupSlotId", 20))
+                rows.append({"player_id": _pid(pl, idmap), "name": pl.get("fullName", ""),
+                             "pos": ESPN_POS.get(pl.get("defaultPositionId"), ""), "slot": slot,
+                             "starter": slot not in BENCH_SLOTS, "pts": round(float(pts or 0), 2)})
+            if rows:
+                out[int(t["teamId"])] = rows
+    return out
+
+
+def _history(s, url, league, idmap, last_week: int):
+    """Box scores for every completed week (who started, who scored)."""
+    for w in range(1, last_week + 1):
+        flt = {"schedule": {"filterMatchupPeriodIds": {"value": [w]}}}
+        r = s.get(url, params=[("view", "mBoxscore"), ("view", "mMatchupScore"), ("scoringPeriodId", w)],
+                  headers={"x-fantasy-filter": json.dumps(flt)}, timeout=60)
+        r.raise_for_status()
+        box = parse_boxscore(r.json(), w, idmap)
+        if box:
+            league.boxscores[w] = box
+
+
+def parse_transactions(data: dict, week: int, idmap: dict) -> list:
+    out = []
+    for t in data.get("transactions", []) or []:
+        if t.get("status") != "EXECUTED":
+            continue
+        items = []
+        for it in t.get("items", []) or []:
+            kind = it.get("type")
+            if kind not in ("ADD", "DROP", "TRADE"):
+                continue
+            eid = int(it.get("playerId", 0) or 0)
+            pid = idmap.get(eid) if eid > 0 else _pid({"id": eid}, idmap)
+            items.append({"player_id": pid, "espn_id": eid, "kind": kind,
+                          "from": it.get("fromTeamId"), "to": it.get("toTeamId")})
+        if items:
+            out.append({"id": t.get("id"), "week": week, "type": t.get("type", ""), "team": t.get("teamId"),
+                        "date": t.get("processDate") or t.get("proposedDate"), "items": items})
+    return out
+
+
+def _transactions(s, url, league, idmap, last_week: int):
+    seen = set()
+    for w in range(1, last_week + 2):
+        r = s.get(url, params=[("view", "mTransactions2"), ("scoringPeriodId", w)], timeout=60)
+        r.raise_for_status()
+        for t in parse_transactions(r.json(), w, idmap):
+            if t["id"] in seen:
+                continue
+            seen.add(t["id"])
+            league.transactions.append(t)
 
 
 def espn_rate(stats: list, season: int, week: int) -> float | None:

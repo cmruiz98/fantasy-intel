@@ -8,7 +8,7 @@ import traceback
 import numpy as np
 import pandas as pd
 
-from . import advanced, advisor, config, consensus, depth, dstk, espn, injuries, model, playoffs, report, sources, usage, vegas, web
+from . import advanced, advisor, config, consensus, depth, dstk, espn, injuries, model, playoffs, powerrank, report, sources, usage, vegas, web
 
 
 def log(*a):
@@ -140,7 +140,10 @@ def main():
     names = dict(zip(players.gsis_id, players.display_name))
     rated = dict(zip(df.player_id, df.proj_ppg))
     fill_ins = [f for f in fill_ins if f["injured_id"] in rated]
-    df["fill_in_for"] = df.player_id.map({f["fill_in_id"]: f["injured"] for f in fill_ins})
+    # all season's takeovers decide who the handcuff is; only the last two weeks are news
+    last_wk = max((f.get("week", 0) for f in fill_ins), default=0)
+    recent_fills = [f for f in fill_ins if f.get("week", 0) >= last_wk - 1]
+    df["fill_in_for"] = df.player_id.map({f["fill_in_id"]: f["injured"] for f in recent_fills})
 
     if config.MOCK_LEAGUE:
         league = espn.mock(df, plan_week=plan_week)
@@ -189,7 +192,7 @@ def main():
            "replacement": repl, "lineup": lineup, "teams": teams,
            "data_through_week": int(cur.week.max()) if len(cur) else 0,
            "league": None, "league_error": league_error,
-           "injury_feeds": feed_status, "fill_ins": fill_ins,
+           "injury_feeds": feed_status, "fill_ins": recent_fills,
            "depth_moves": depth_moves, "depth_status": depth_status,
            "lines": {t: {k: v for k, v in ln.items()} for t, ln in lines.items()}, "lines_status": lines_status,
            "web_status": web.summary(),
@@ -231,6 +234,8 @@ def main():
             "team": adv.my_team(), "waivers": adv.waivers(), "stashes": adv.waivers(limit=10, stashes=True),
             "trades": adv.trade_lists(),
             "trade_ideas": adv.trade_ideas(), "partners": adv.partners(), "note": league.error,
+            # the same advice from every other team's seat (Waivers and Trades tabs' team picker)
+            "by_team": {str(t): adv.for_team(t) for t in league.teams if t != league.my_team_id},
             "slots": league.slots_full or {**lineup, "D/ST": 1, "K": 1},
             "rosters": {str(tid): [{"player_id": e["player_id"], "name": e["name"], "pos": e["pos"], "slot": e["slot"],
                                     "espn_week_proj": e.get("espn_week_proj", league.espn_week_proj.get(e.get("espn_id")))}
@@ -251,6 +256,14 @@ def main():
             units["pct_change"] = units.player_id.map(lambda p: league.ownership.get(p, (None, None))[1])
         units["ros_value"] = units.ros_points
         df = pd.concat([df, units], ignore_index=True)
+
+    # ---- demo league: rebuild its past scores from real NFL points so the history is coherent
+    if league and league.mock and league.schedule:
+        done = sorted({m["week"] for m in league.schedule if m["winner"] != "UNDECIDED"})
+        try:
+            powerrank.synthesize(league, df, season, done, rewrite_scores=True)
+        except Exception as e:
+            log("  demo box scores unavailable:", repr(e))
 
     # ---- playoff odds: simulate the rest of the regular season
     if out["league"] and league and league.schedule:
@@ -286,6 +299,12 @@ def main():
                                  sorted(po.items(), key=lambda x: -x[1]["playoff_pct"])))
         except Exception as e:
             log("  playoff simulation failed:", repr(e))
+        try:
+            out["league"]["power"] = powerrank.build(league, df, out["league"].get("playoffs"), season)
+            if out["league"]["power"]:
+                log(f"  power rankings for week {out['league']['power']['week']} ({out['league']['power']['source']} box scores)")
+        except Exception as e:
+            log("  power rankings failed:", repr(e))
 
     for c in PLAYER_COLS:
         if c not in df:
@@ -301,6 +320,13 @@ def main():
             L[k] = [{k2: v for k2, v in p.items() if k2 in keep} for p in L[k]]
         for k in ("buy_low", "sell_high"):
             L["trades"][k] = [{k2: v for k2, v in p.items() if k2 in keep} for p in L["trades"][k]]
+        # other teams' lists carry only the advice; the page fills in player details by id
+        slim = {"player_id", "score", "drop", "why", "gain_week", "waiver_status", "lineup_note"}
+        for b in L.get("by_team", {}).values():
+            for k in ("waivers", "stashes"):
+                b[k] = [{k2: v for k2, v in p.items() if k2 in slim} for p in b[k]]
+            for k in ("buy_low", "sell_high"):
+                b["trades"][k] = [{k2: v for k2, v in p.items() if k2 in slim} for p in b["trades"][k]]
 
     out = clean(out)
     config.SITE.mkdir(parents=True, exist_ok=True)

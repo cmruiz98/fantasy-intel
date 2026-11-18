@@ -88,6 +88,19 @@ class Advisor:
                 ranks[t][pos] = i + 1
         return ranks
 
+    def for_team(self, tid) -> dict:
+        """Waivers, needs, trade lists, trade ideas and partners from another team's point of view
+        (the same analysis as yours, with that team in your seat)."""
+        saved = self.league.my_team_id
+        self.league.my_team_id = tid
+        try:
+            team = self.my_team()
+            return {"team": {k: team[k] for k in ("team_id", "name", "needs", "surplus") if k in team},
+                    "waivers": self.waivers(), "stashes": self.waivers(limit=10, stashes=True),
+                    "trades": self.trade_lists(), "trade_ideas": self.trade_ideas(), "partners": self.partners()}
+        finally:
+            self.league.my_team_id = saved
+
     # ------------------------------------------------------------------ my team
     def my_team(self) -> dict:
         tid = self.league.my_team_id

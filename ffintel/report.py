@@ -86,6 +86,9 @@ dialog::backdrop{background:rgba(9,11,15,.55)}
 .tahead{display:flex;gap:6px;align-items:center}.tahead select{flex:1;min-width:0}
 .taDest{font-size:12px;padding:3px 6px;border-radius:7px;max-width:100%}
 .flow{padding:6px 0;border-bottom:1px dashed var(--line);font-size:13.5px}
+.pr{display:grid;grid-template-columns:52px minmax(0,1fr);gap:14px;padding:16px 0;border-bottom:1px solid var(--line)}.pr:last-child{border-bottom:0}
+.pr-rank{font-size:30px;font-weight:800;line-height:1;text-align:center;font-variant-numeric:tabular-nums}.pr-move{font-size:12px;text-align:center;margin-top:4px}
+.pr h3{margin:0 0 2px;font-size:17px}.pr p{margin:8px 0 0;line-height:1.55;font-size:14.5px}.pr .meta{font-size:12.5px;color:var(--mute)}
 .obar{height:7px;background:var(--chip);border-radius:4px;overflow:hidden;min-width:56px;margin-top:3px}.obar>div{height:100%;background:var(--acc);border-radius:4px}
 .odds{display:flex;align-items:center;gap:8px;justify-content:flex-end}.odds b{min-width:42px;text-align:right}
 .wk{display:inline-block;font-size:11px;padding:2px 5px;border-radius:6px;margin:1px 1px;background:var(--chip);white-space:nowrap;font-variant-numeric:tabular-nums}
@@ -162,6 +165,17 @@ const POSR={};
 function posRates(tid){if(!POSR[tid])POSR[tid]=posStrength(rosterOf(tid).filter(p=>!UNIT_POS.includes(p.position)),rateOf);return POSR[tid]}
 const lineupRate=tid=>{const r=posRates(tid);return r.QB+r.RB+r.WR+r.TE};
 const UNIT_POS=['D/ST','K'];
+// Waivers and Trades can be viewed from any team's seat
+let VT=L?L.team.team_id:null;
+const ADV=()=>{if(!L)return {};if(VT===L.team.team_id)return {waivers:L.waivers,stashes:L.stashes,trades:L.trades,trade_ideas:L.trade_ideas,partners:L.partners,mine:true};
+  const b=(L.by_team||{})[String(VT)], fill=a=>(a||[]).map(r=>Object.assign({},byId[r.player_id]||{},r));
+  return b?Object.assign({mine:false},b,{waivers:fill(b.waivers),stashes:fill(b.stashes),trades:{buy_low:fill((b.trades||{}).buy_low),sell_high:fill((b.trades||{}).sell_high)}}):{waivers:[],stashes:[],trades:{buy_low:[],sell_high:[]},trade_ideas:[],partners:null,mine:false}};
+function teamPicker(tab){
+  const list=(L.team.strength||[]).slice().sort((a,b)=>(a.team_id===L.team.team_id?-1:b.team_id===L.team.team_id?1:a.name.localeCompare(b.name)));
+  return `<div class="card" style="padding:12px 18px"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b style="font-size:14px">Team</b>
+    <select aria-label="Team" onchange="VT=+this.value;go('${tab}')">${list.map(t=>`<option value="${t.team_id}" ${t.team_id===VT?'selected':''}>${esc(t.name)}</option>`).join('')}</select>
+    <span class="mute" style="font-size:13px">${VT===L.team.team_id?'Showing your team.':'Showing it from '+esc(tName(VT))+'\'s side.'}</span></div></div>`;
+}
 const gen=new Date(D.generated);
 $('#meta').textContent=`${D.season} season · week ${D.week}${D.plan_week!==D.week?` (planning for week ${D.plan_week})`:''} · stats through week ${D.data_through_week} · updated ${gen.toLocaleString()}`;
 
@@ -258,14 +272,16 @@ const views={
  },
  waivers(){
   if(!L)return noLeague();
-  return `<div class="card"><h2>Waiver targets</h2><p class="sub">Ranked by how much each player improves your lineup for the rest of the season, plus bench value. "Drop" is your least valuable bench player.</p>
-  ${table(L.waivers,[{k:'name',h:'Player',l:1,f:nm},{k:'score',h:'Score',f:x=>f1(x.score)},{k:'gain_week',h:'+Lineup/wk',f:x=>sgn(x.gain_week)},{k:'proj_ppg',h:'Proj',f:x=>f1(x.proj_ppg)},{k:'pct_owned',h:'Own%',f:x=>x.pct_owned==null?'–':f0(x.pct_owned)+(x.pct_change?` <span class="${x.pct_change>0?'good':'bad'}">${sgn(x.pct_change)}</span>`:'')},{k:'role_share',h:'Role',f:x=>pct(x.role_share),t:'Snap share in his last two games'},{k:'drop',h:'Drop',l:1},{k:'why',h:'Why',l:1,f:x=>`<div class="why">${esc(x.why)}</div>`}],{})}</div>
-  ${L.stashes&&L.stashes.length?`<div class="card"><h2>Injured stashes</h2><p class="sub">Free agents worth a bench spot for later, not help this week.</p>${table(L.stashes,[{k:'name',h:'Player',l:1,f:nm},{k:'exp_missed',h:'Games out',f:x=>f1(x.exp_missed)},{k:'proj_ppg',h:'Proj when back',f:x=>f1(x.proj_ppg)},{k:'ros_value',h:'ROS value',f:x=>f0(x.ros_value)},{k:'inj_detail',h:'Status',l:1,f:x=>`<div class="why">${esc(x.inj_detail||'')}</div>`}],{})}</div>`:''}
+  const A=ADV(), who=A.mine?'your':esc(tName(VT))+'\'s';
+  return `${teamPicker('waivers')}<div class="card"><h2>Waiver targets</h2><p class="sub">Ranked by how much each player improves ${who} lineup for the rest of the season, plus bench value. "Drop" is ${who} least valuable bench player.</p>
+  ${table(A.waivers||[],[{k:'name',h:'Player',l:1,f:nm},{k:'score',h:'Score',f:x=>f1(x.score)},{k:'gain_week',h:'+Lineup/wk',f:x=>sgn(x.gain_week)},{k:'proj_ppg',h:'Proj',f:x=>f1(x.proj_ppg)},{k:'pct_owned',h:'Own%',f:x=>x.pct_owned==null?'–':f0(x.pct_owned)+(x.pct_change?` <span class="${x.pct_change>0?'good':'bad'}">${sgn(x.pct_change)}</span>`:'')},{k:'role_share',h:'Role',f:x=>pct(x.role_share),t:'Snap share in his last two games'},{k:'drop',h:'Drop',l:1},{k:'why',h:'Why',l:1,f:x=>`<div class="why">${esc(x.why)}</div>`}],{})}</div>
+  ${A.stashes&&A.stashes.length?`<div class="card"><h2>Injured stashes</h2><p class="sub">Free agents worth a bench spot for later, not help this week.</p>${table(A.stashes,[{k:'name',h:'Player',l:1,f:nm},{k:'exp_missed',h:'Games out',f:x=>f1(x.exp_missed)},{k:'proj_ppg',h:'Proj when back',f:x=>f1(x.proj_ppg)},{k:'ros_value',h:'ROS value',f:x=>f0(x.ros_value)},{k:'inj_detail',h:'Status',l:1,f:x=>`<div class="why">${esc(x.inj_detail||'')}</div>`}],{})}</div>`:''}
   <div class="card"><h2>Best available by position</h2><p class="sub">Healthy and playing this week. Injured free agents are in the stash list above.</p>${['QB','RB','WR','TE'].map(ps=>{const r=P.filter(p=>p.position===ps&&!p.owner_name&&p.ros_games>0&&(p.exp_missed||0)<1&&(p.play_prob==null||p.play_prob>=0.5||p.on_bye)).slice(0,5);return `<p style="margin:8px 0 2px"><b>${ps}</b></p>`+r.map(p=>`<div class="p" style="cursor:pointer" onclick="detail('${p.player_id}')">${nm(p)} <span class="mute">${f1(p.proj_ppg)} proj · ${ps}${f0(p.own_pos_rank)}</span></div>`).join('')}).join('')}</div>`;
  },
  trades(){
   if(!L)return noLeague();
-  const Pn=L.partners||{mine:{needs:[],ranks:{},surplus:[]},teams:[]}, me=Pn.mine, n=L.team.strength.length;
+  const A=ADV(), Pn=A.partners||{mine:{needs:[],ranks:{},surplus:[]},teams:[]}, me=Pn.mine, n=L.team.strength.length;
+  const nm_=A.mine?'You':esc(tName(VT)), your=A.mine?'your':esc(tName(VT))+'\'s';
   const chip=(ps,rank)=>`<span class="tag ${rank>n*2/3?'O':rank<=n/3?'U':'S'}" style="margin:2px">${ps} ${ord(rank)}</span>`;
   const list=a=>a&&a.length?a.join(', '):'<span class="mute">none</span>';
   const partners=Pn.teams.map(t=>`<tr><td class="l"><b>${esc(t.team)}</b></td><td class="l">${['QB','RB','WR','TE'].map(ps=>chip(ps,t.ranks[ps])).join('')}</td>
@@ -273,23 +289,23 @@ const views={
      <td class="l">${t.you_fill_their_need.length?`<span class="good">${t.you_fill_their_need.join(', ')}</span>`:'<span class="mute">—</span>'}</td>
      <td>${'●'.repeat(Math.round(t.fit))||'<span class="mute">·</span>'}</td></tr>`).join('');
   const view=g=>g>=0.5?['U','They should like it']:g>=-0.15?['S','Fair in their eyes']:['O','Tough sell'];
-  const ideas=L.trade_ideas.map((i,k)=>{const [vc,vt]=view(i.their_gain_week_mkt);return `<div class="idea">
+  const ideas=(A.trade_ideas||[]).map((i,k)=>{const [vc,vt]=view(i.their_gain_week_mkt);return `<div class="idea">
      <div class="idea-top"><b>${esc(i.team)}</b><span class="tag ${vc}">${vt}</span></div>
-     <div class="trade"><div><small>You give</small><br>${i.give.map((g,j)=>`${pos(i.give_pos[j])}<b>${esc(g)}</b>`).join('<br>')}</div><div class="arrow">⇄</div>
-       <div><small>You get</small><br>${i.get.map((g,j)=>`${pos(i.get_pos[j])}<b>${esc(g)}</b> ${verdict(i.get_verdicts[j])}`).join('<br>')}</div></div>
-     <div class="idea-nums"><span>You <b class="good">${sgn(i.my_gain_ros)} pts</b> <span class="mute">(${sgn(i.my_gain_week)}/wk)</span></span>
+     <div class="trade"><div><small>${nm_} give${A.mine?'':'s'}</small><br>${i.give.map((g,j)=>`${pos(i.give_pos[j])}<b>${esc(g)}</b>`).join('<br>')}</div><div class="arrow">⇄</div>
+       <div><small>${nm_} get${A.mine?'':'s'}</small><br>${i.get.map((g,j)=>`${pos(i.get_pos[j])}<b>${esc(g)}</b> ${verdict(i.get_verdicts[j])}`).join('<br>')}</div></div>
+     <div class="idea-nums"><span>${nm_} <b class="good">${sgn(i.my_gain_ros)} pts</b> <span class="mute">(${sgn(i.my_gain_week)}/wk)</span></span>
        <span>Them <b class="${i.their_gain_week_mkt>=0?'good':'bad'}">${sgn(i.their_gain_ros_mkt)}</b> <span class="mute">by consensus · ${sgn(i.their_gain_week*WKS)} by ours</span></span></div>
      ${i.why?`<p class="why" style="margin:6px 0 8px">${esc(i.why)}</p>`:''}
      <a class="btn" onclick="openTrade(${k})">Open in trade analyzer →</a></div>`}).join('');
-  return `<div class="card"><h2>Your team's needs</h2><p class="sub">Where your starting lineup ranks in the league by position. Red is a need, green is a strength.</p>
+  return `${teamPicker('trades')}<div class="card"><h2>${A.mine?'Your team':esc(tName(VT))}'s needs</h2><p class="sub">Where ${your} starting lineup ranks in the league by position. Red is a need, green is a strength.</p>
      <div>${['QB','RB','WR','TE'].map(ps=>chip(ps,me.ranks[ps]||0)).join('')}</div>
      <p class="sub" style="margin:10px 0 0">Needs: <b>${list(me.needs)}</b> · Tradeable surplus (bench players who'd start elsewhere): <b>${list(me.surplus)}</b></p></div>
-  <div class="card"><h2>Trade partners</h2><p class="sub">Every team's position ranks, whether their bench can fill your needs, and whether yours can fill theirs. More dots = better fit.</p>
-     ${`<div class="tw"><table><thead><tr><th class="l">Team</th><th class="l">Their ranks</th><th class="l">Can fill your need at</th><th class="l">You can fill theirs at</th><th>Fit</th></tr></thead><tbody>${partners}</tbody></table></div>`}</div>
-  <div class="card"><h2>Trade ideas</h2><p class="sub">Each idea improves your team (starting lineup plus handcuff insurance) using this app's projections, and it does not weaken their lineup by consensus, which is how they'll judge it. Ideas that fill a need on both sides come first.</p>
+  <div class="card"><h2>Trade partners</h2><p class="sub">Every team's position ranks, whether their bench can fill ${your} needs, and whether ${A.mine?'yours':'theirs'} can fill theirs. More dots = better fit.</p>
+     ${`<div class="tw"><table><thead><tr><th class="l">Team</th><th class="l">Their ranks</th><th class="l">Can fill ${your} need at</th><th class="l">${nm_} can fill theirs at</th><th>Fit</th></tr></thead><tbody>${partners}</tbody></table></div>`}</div>
+  <div class="card"><h2>Trade ideas</h2><p class="sub">Each idea improves ${A.mine?'your team':esc(tName(VT))} (starting lineup plus handcuff insurance) using this app's projections, and it does not weaken their lineup by consensus, which is how they'll judge it. Ideas that fill a need on both sides come first.</p>
      <div class="ideas">${ideas||'<p class="mute">No trades clear both bars right now.</p>'}</div></div>
-  <div class="card"><h2>Buy low</h2><p class="sub">On other rosters, and we rate them well above consensus.</p>${table(L.trades.buy_low,[{k:'name',h:'Player',l:1,f:nm},{k:'owner_name',h:'Team',l:1},{k:'proj_ppg',h:'Proj',f:x=>f1(x.proj_ppg)},{k:'rank_gap',h:'Us / mkt',f:x=>`${x.position}${f0(x.own_pos_rank)} / ${x.position}${f0(x.consensus_pos_rank)}`},{k:'gap_ppg',h:'Edge/g',f:x=>`<span class="good">${sgn(x.gap_ppg)}</span>`}],{sort:'gap_ppg'})}</div>
-  <div class="card"><h2>Sell high</h2><p class="sub">Your players the market likes more than we do.</p>${table(L.trades.sell_high,[{k:'name',h:'Player',l:1,f:nm},{k:'proj_ppg',h:'Proj',f:x=>f1(x.proj_ppg)},{k:'rank_gap',h:'Us / mkt',f:x=>`${x.position}${f0(x.own_pos_rank)} / ${x.position}${f0(x.consensus_pos_rank)}`},{k:'gap_ppg',h:'Edge/g',f:x=>`<span class="bad">${sgn(x.gap_ppg)}</span>`},{k:'note',h:'Note',l:1,f:x=>`<div class="why">${esc(x.note)}</div>`}],{})}</div>`;
+  <div class="card"><h2>Buy low</h2><p class="sub">On other rosters, and we rate them well above consensus.</p>${table((A.trades||{}).buy_low||[],[{k:'name',h:'Player',l:1,f:nm},{k:'owner_name',h:'Team',l:1},{k:'proj_ppg',h:'Proj',f:x=>f1(x.proj_ppg)},{k:'rank_gap',h:'Us / mkt',f:x=>`${x.position}${f0(x.own_pos_rank)} / ${x.position}${f0(x.consensus_pos_rank)}`},{k:'gap_ppg',h:'Edge/g',f:x=>`<span class="good">${sgn(x.gap_ppg)}</span>`}],{sort:'gap_ppg'})}</div>
+  <div class="card"><h2>Sell high</h2><p class="sub">${A.mine?'Your':esc(tName(VT))+'\'s'} players the market likes more than we do.</p>${table((A.trades||{}).sell_high||[],[{k:'name',h:'Player',l:1,f:nm},{k:'proj_ppg',h:'Proj',f:x=>f1(x.proj_ppg)},{k:'rank_gap',h:'Us / mkt',f:x=>`${x.position}${f0(x.own_pos_rank)} / ${x.position}${f0(x.consensus_pos_rank)}`},{k:'gap_ppg',h:'Edge/g',f:x=>`<span class="bad">${sgn(x.gap_ppg)}</span>`},{k:'note',h:'Note',l:1,f:x=>`<div class="why">${esc(x.note)}</div>`}],{})}</div>`;
  },
  value(){
   const u=P.filter(p=>p.verdict==='Undervalued').sort((a,b)=>b.gap_ppg-a.gap_ppg), o=P.filter(p=>p.verdict==='Overvalued').sort((a,b)=>a.gap_ppg-b.gap_ppg);
@@ -298,6 +314,19 @@ const views={
   return `<div class="card"><h2>Undervalued</h2><p class="sub">We project at least 1.5 more points per game than the consensus rank implies.</p>${table(u,cols,{})}</div>
   <div class="card"><h2>Overvalued</h2><p class="sub">We project at least 1.5 fewer points per game than consensus.</p>${table(o,cols,{})}</div>
   <div class="card"><h2>Star guardrail</h2><p class="sub">Proven stars off to slow starts with normal health and role. Our model dipped a bit, but we don't call them overvalued; history says they bounce back.</p>${table(g,cols,{})}</div>`;
+ },
+ power(){
+  if(!L)return noLeague();
+  const PR=L.power; if(!PR)return `<div class="card"><h2>Power rankings</h2><p class="mute">Rankings start after the first week is played.</p></div>`;
+  const mv=t=>t.move>0?`<span class="good">▲${t.move}</span>`:t.move<0?`<span class="bad">▼${-t.move}</span>`:'<span class="mute">–</span>';
+  const cards=PR.teams.map(t=>`<div class="pr"><div><div class="pr-rank">${t.rank}</div><div class="pr-move">${mv(t)}</div></div>
+    <div><h3><a style="cursor:pointer;color:var(--ink)" onclick="TV.id=${t.team_id};go('team')">${esc(t.name)}</a></h3>
+    <div class="meta">${esc(t.record)} · ${f1(t.pf)} PF · all-play ${esc(t.allplay)} · power ${f1(t.score)}${t.playoff!=null?' · playoffs '+pctS(t.playoff):''}${t.week_pts!=null?' · week '+PR.week+': '+f1(t.week_pts):''}</div>
+    ${t.paras.map(x=>`<p>${esc(x)}</p>`).join('')}</div></div>`).join('');
+  return `<div class="card"><h2>Week ${PR.week} power rankings</h2>
+    <p class="sub">Power score = all-play record 30% (how often a team's score would have beaten everyone that week, i.e. the record without schedule luck), win percentage 20%, last three weeks' scoring 20%, and roster strength for the rest of the season 30% (best lineup each week, injuries counted). Arrows compare with the ranking after week ${PR.week-1}. Tap a team to open it.${PR.source!=='espn'?' <b>Box scores came from real NFL points with lineups set by projection, because ESPN\'s weren\'t available.</b>':''}</p>
+    ${PR.notes.map(x=>`<p style="margin:6px 0 0;font-size:14px">${esc(x)}</p>`).join('')}</div>
+  <div class="card">${cards}</div>`;
  },
  units(){
   const U=P.filter(p=>UNIT_POS.includes(p.position)).map(p=>Object.assign({},p,p.metrics||{},{next3:(p.wk_pts||[]).slice(0,3).reduce((a,b)=>a+b,0)}));
@@ -331,7 +360,7 @@ const views={
   const fills=(D.fill_ins||[]).map(f=>{const p=byId[f.fill_in_id];return `<div style="padding:6px 0;border-bottom:1px dashed var(--line)">${pos(f.position)}<b>${esc(f.fill_in)}</b> <span class="mute">${esc(f.team)}</span> took over for <b>${esc(f.injured)}</b> <span class="mute">(${f.plays} plays after the injury)</span>${p?` · <a style="color:var(--acc);cursor:pointer" onclick="detail('${p.player_id}')">${p.owner_name?'on '+esc(p.owner_name):'free agent'}</a>`:''}</div>`}).join('');
   const cols=[{k:'name',h:'Player',l:1,f:nm},{k:'inj_detail',h:'Detail',l:1,f:x=>`<div class="why">${esc(x.inj_detail)}</div>`},{k:'play_prob',h:'Play next wk',f:x=>playOdds(x)},{k:'exp_missed',h:'Exp. missed',f:x=>f1(x.exp_missed)},{k:'owner_name',h:'Rostered',l:1,f:x=>esc(x.owner_name||'FA')},{k:'inj_updated',h:'Source',l:1,f:x=>`${esc(x.inj_source)} <span class="mute">${ago(x.inj_updated)}</span>`}];
   return `<div class="card"><h2>Hurt in the last game</h2><p class="sub">Read straight from play-by-play within hours of each game, days before the official injury report. "Left game" means he never came back; how serious it is shows up once ESPN, Sleeper or the practice report weigh in.</p>${table(game,cols,{})}</div>
-  ${fills?`<div class="card"><h2>Who stepped in</h2><p class="sub">The teammate who took the injured player's work for the rest of the game. Often the week's best waiver add.</p>${fills}</div>`:''}
+  ${fills?`<div class="card"><h2>Who stepped in</h2><p class="sub">The last two weeks: a backup whose share of the work jumped after a starter left the game hurt (backup quarterbacks, the next running back up). Only shown when one player clearly took over; often the week's best waiver add.</p>${fills}</div>`:''}
   ${depthCard()}
   <div class="card"><h2>Every injury status</h2><p class="sub">The most serious current signal wins; tap a player to see every source. Stale info is dropped automatically (e.g. last week's "Questionable" once he's played, or an in-game injury once the next official report is out).</p>${table(all,[...cols.slice(0,1),{k:'inj_status',h:'Status',l:1,f:x=>inj(x)},...cols.slice(1)],{})}</div>
   ${qbc.length?`<div class="card"><h2>Quarterback changes</h2><p class="sub">When a starting QB goes down, his pass catchers lose value too. The backup is rated on his own history, and everyone who catches passes from him is adjusted by the gap.</p>
@@ -630,8 +659,8 @@ function taInit(){
   if(TA.teams.length>=2)return;
   const me=L.team.team_id;TA.teams=[me,(allTeams().find(t=>t.team_id!==me)||{}).team_id];
 }
-function openTrade(k){const i=L.trade_ideas[k];TA.teams=[L.team.team_id,i.team_id];TA.moves=new Map();
-  i.give_ids.forEach(id=>TA.moves.set(id,i.team_id));i.get_ids.forEach(id=>TA.moves.set(id,L.team.team_id));go('analyzer');window.scrollTo(0,0)}
+function openTrade(k){const i=ADV().trade_ideas[k];TA.teams=[VT,i.team_id];TA.moves=new Map();
+  i.give_ids.forEach(id=>TA.moves.set(id,i.team_id));i.get_ids.forEach(id=>TA.moves.set(id,VT));go('analyzer');window.scrollTo(0,0)}
 function taClean(){  // drop picks from teams no longer in the deal; re-aim picks at teams that left
   for(const [pid,dest] of [...TA.moves]){
     const p=byId[pid]; if(!p||!TA.teams.includes(p.owner)){TA.moves.delete(pid);continue}
@@ -720,7 +749,7 @@ document.addEventListener('change',e=>{
   }
 });
 
-const TABS=[['team','Team'],['waivers','Waivers'],['trades','Trades'],['analyzer','Trade analyzer'],['value','Value board'],['rankings','Rankings'],['units','D/ST & K'],['injuries','Injuries'],['method','How it works']];
+const TABS=[['team','Team'],['power','Power rankings'],['waivers','Waivers'],['trades','Trades'],['analyzer','Trade analyzer'],['value','Value board'],['rankings','Rankings'],['units','D/ST & K'],['injuries','Injuries'],['method','How it works']];
 function go(k){document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.k===k));$('#main').innerHTML=views[k]();try{localStorage.setItem('tab',k)}catch(e){}}
 $('#tabs').innerHTML=TABS.map(([k,h])=>`<button data-k="${k}">${h}</button>`).join('');
 document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>go(b.dataset.k));
