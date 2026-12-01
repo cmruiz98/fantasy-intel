@@ -287,8 +287,20 @@ def main():
             for r in rows:
                 if r["hc_of"] and r["hc_of"] in by_id:
                     extra[r["hc_of"]] = sim_row(r["hc_of"])
+        # waiver wire: what a manager could pick up to fill a slot his bench can't (byes, injuries)
+        owned = {e.get("player_id") for es in league.rosters.values() for e in es}
+        waiver = {}
+        for pos in ("QB", "RB", "WR", "TE", "D/ST", "K"):
+            pool = [r["wk_pts"] for pid, r in by_id.items() if r["position"] == pos and pid not in owned]
+            if not pool:
+                continue
+            W = max(len(x) for x in pool)
+            per_week = [sorted((x[w] if w < len(x) and x[w] == x[w] else 0.0 for x in pool), reverse=True) for w in range(W)]
+            # the 2nd- and 3rd-best free agents: the very best may be claimed by someone else
+            waiver[pos] = [[(col[k] if len(col) > k else 0.0) for col in per_week] for k in (1, 2)]
+        out["waiver_level"] = {p: [round(v, 1) for v in opts[0]] for p, opts in waiver.items()}
         try:
-            out["league"]["playoffs"] = playoffs.simulate(league, rows_by_team, plan_week, extra=extra)
+            out["league"]["playoffs"] = playoffs.simulate(league, rows_by_team, plan_week, extra=extra, waiver=waiver)
             out["league"]["standings"] = {str(t): r for t, r in league.records.items()}
             out["league"]["divisions"] = {str(t): league.division_names.get(d, f"Division {d}") for t, d in league.divisions.items()}
             out["league"]["rosters"] = {str(tid): [{"player_id": e["player_id"], "name": e["name"], "pos": e["pos"], "slot": e["slot"],

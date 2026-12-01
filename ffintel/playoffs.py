@@ -16,14 +16,18 @@ hurt: measured on 2023-25 fantasy starters, about 5.7% of games start a new abse
 2.4 games on average (3.3 for quarterbacks), half of them a single game. Each simulated week
 every manager starts his best AVAILABLE lineup, so the bench covers injuries and byes, and
 when a starting running back sits his backup gets the fill-in role (75% of the starter's
-points). A smaller team-level factor (sd 5%) covers what else no projection knows yet:
+points). When the bench can't cover a slot (a tight end on bye and no second tight end),
+the manager picks someone up: every team can also start a waiver-wire player at each
+position, worth what the free agents are projected for that week (the 2nd- and 3rd-best
+available, since the very best may get claimed first). A smaller team-level factor (sd 5%) covers what else no projection knows yet:
 breakouts, slumps, role changes.
 
 Weeks already played count as they finished; a week in progress uses ESPN's live score and
 live projection. Then standings are built the way ESPN seeds your league: record first,
 then the tiebreaker your league uses (total points by default), division winners
-guaranteed a spot if your league has divisions. Teams beyond the playoff bracket's
-power of two get first-round byes (6 teams -> the top 2).
+guaranteed a spot and the top seeds (one per division, ordered by record) if your league
+has divisions. Teams beyond the playoff bracket's power of two get first-round byes
+(6 teams -> the top 2).
 """
 import math
 
@@ -41,6 +45,7 @@ TEAM_SD = 0.05     # season-long uncertainty in each team's level (injuries are 
 HAZARD = {"QB": 0.059, "RB": 0.053, "WR": 0.060, "TE": 0.057}
 DURATION = {"QB": 3.3, "RB": 2.4, "WR": 2.5, "TE": 2.4}
 HANDCUFF_SHARE = 0.75
+PICKUP_GAP = 0.5   # a manager grabs a free agent when his best option scores under half of one
 SIMS = 20000
 
 
@@ -58,6 +63,8 @@ def availability(r, sims, rng):
     A = np.ones((sims, W), bool)
     if r["pos"] not in HAZARD:
         return A  # defenses and kickers always "play"
+    if r.get("fa"):
+        return A  # a waiver pickup is whoever is healthy that week
     pp = r.get("play")
     pp = 1.0 if pp is None or pp != pp else float(pp)
     e = r.get("exp")
@@ -89,24 +96,34 @@ def availability(r, sims, rng):
 
 
 def best_lineup(rows, slots, w):
-    """(expected points, variance, starters) for week index w."""
-    pool = sorted(rows, key=lambda r: -(r["wk"][w] if w < len(r["wk"]) else 0))
+    """(expected points, variance, starters) for week index w. Free-agent rows (fa=True)
+    only start when the roster's best option for the slot is empty or under PICKUP_GAP of
+    them: they fill holes, they don't replace starters a manager would keep."""
+    val = lambda r: r["wk"][w] if w < len(r["wk"]) else 0.0
+    pool = sorted([r for r in rows if not r.get("fa")], key=lambda r: -val(r))
+    fas = sorted([r for r in rows if r.get("fa")], key=lambda r: -val(r))
     used, mean, var, starters = set(), 0.0, 0.0, []
     for slot in SLOT_ORDER:
         for _ in range(int(slots.get(slot, 0) or 0)):
-            for r in pool:
-                if r["id"] not in used and r["pos"] in FITS[slot]:
-                    v = r["wk"][w] if w < len(r["wk"]) else 0.0
-                    used.add(r["id"])
-                    mean += v
-                    var += player_sd(r["pos"], v, r.get("scale", 1.0)) ** 2
-                    starters.append((slot, r["id"], round(v, 1)))
-                    break
+            pick = next((r for r in pool if r["id"] not in used and r["pos"] in FITS[slot]), None)
+            fa = next((r for r in fas if r["id"] not in used and r["pos"] in FITS[slot]), None)
+            if fa and (pick is None or val(pick) < PICKUP_GAP * val(fa)):
+                pick = fa
+            if pick is None:
+                continue
+            v = val(pick)
+            used.add(pick["id"])
+            mean += v
+            var += player_sd(pick["pos"], v, pick.get("scale", 1.0)) ** 2
+            starters.append((slot, pick["id"], round(v, 1)))
     return mean, var, starters
 
 
 def _seed(wins, pf, team_ids, n_playoff, divisions, h2h_rule):
-    """Order of finish for one simulated season (indices into team_ids)."""
+    """Order of finish for one simulated season (indices into team_ids).
+
+    With divisions, each division's best record (points as tiebreaker) gets a top seed,
+    division winners first in order of record, then everyone else by record."""
     key = [(-wins[i], -pf[i]) for i in range(len(team_ids))]
     order = sorted(range(len(team_ids)), key=lambda i: key[i])
     if divisions:
@@ -115,20 +132,34 @@ def _seed(wins, pf, team_ids, n_playoff, divisions, h2h_rule):
             members = [i for i in order if divisions.get(team_ids[i]) == d]
             if members:
                 winners.append(members[0])
-        rest = [i for i in order if i not in winners]
-        made = winners + rest[:max(n_playoff - len(winners), 0)]
-        made = sorted(made, key=lambda i: key[i])
-        return made + [i for i in order if i not in made]
+        winners = sorted(winners, key=lambda i: key[i])
+        return winners + [i for i in order if i not in winners]
     return order
 
 
+def waiver_rows(waiver: dict | None) -> list:
+    """Virtual free agents every team can pick up: waiver = {pos: [per week, 1st option],
+    [per week, 2nd option]]}. Two at RB and WR (two starters on bye at once happens),
+    one elsewhere."""
+    rows = []
+    for pos, opts in (waiver or {}).items():
+        for k, wk in enumerate(opts[:2 if pos in ("RB", "WR") else 1]):
+            wk = [float(max(v, 0.0)) for v in wk]
+            rows.append({"id": f"FA_{pos}_{k}", "pos": pos, "wk": wk, "full": wk, "fa": True,
+                         "play": 1.0, "exp": 0.0, "hc_of": None, "scale": 1.0})
+    return rows
+
+
 def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed: int = 11,
-             extra: dict | None = None) -> dict:
+             extra: dict | None = None, waiver: dict | None = None) -> dict:
     """rows_by_team: team_id -> [{"id", "pos", "wk": expected points per week (plan_week on),
     "full": points if he plays, "play": chance to play this week, "exp": expected games missed,
     "hc_of": the starter he backs up, "scale"}]. extra: id -> same, for starters whose
-    backups are rostered but who aren't on any roster themselves."""
+    backups are rostered but who aren't on any roster themselves.
+    waiver: replacement-level free agents by position and week (see waiver_rows)."""
     rng = np.random.default_rng(seed)
+    fa = waiver_rows(waiver)
+    rows_by_team = {t: list(rows) + [dict(r) for r in fa] for t, rows in rows_by_team.items()}
     teams = sorted(league.teams)
     idx = {t: i for i, t in enumerate(teams)}
     T = len(teams)
@@ -155,7 +186,7 @@ def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed:
     level = np.exp(rng.normal(0, TEAM_SD, size=(sims, T)) - TEAM_SD ** 2 / 2)
     # who is available in every simulated week (shared across teams: one Jefferson injury
     # hits his owner and helps whoever rosters his backup)
-    info = {r["id"]: r for t in teams for r in rows_by_team.get(t, [])}
+    info = {r["id"]: r for t in teams for r in rows_by_team.get(t, [])}  # FA rows share an id: same values
     for r in list(info.values()):
         hs_ = r.get("hc_of")
         if hs_ and hs_ not in info and extra and hs_ in extra:
@@ -192,6 +223,7 @@ def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed:
             E[:, j] = mean * a
             R[:, j] = a * rng.normal(mean, sd)
         pos = [r["pos"] for r in rows]
+        is_fa = np.array([bool(r.get("fa")) for r in rows], bool)
         used = np.zeros((sims, n), bool)
         total = np.zeros(sims)
         for slot in SLOT_ORDER:
@@ -199,9 +231,13 @@ def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed:
             for _ in range(int(slots.get(slot, 0) or 0)):
                 if not elig.any():
                     break
-                cand = np.where(elig[None, :] & ~used, E, -np.inf)
-                j = cand.argmax(1)
-                ok = cand[ar, j] > -np.inf
+                own = np.where((elig & ~is_fa)[None, :] & ~used, E, -np.inf)
+                fa = np.where((elig & is_fa)[None, :] & ~used, E, -np.inf)
+                j, fj = own.argmax(1), fa.argmax(1)
+                oe, fe = own[ar, j], fa[ar, fj]
+                take_fa = (fe > -np.inf) & ((oe == -np.inf) | (oe < PICKUP_GAP * fe))
+                j = np.where(take_fa, fj, j)
+                ok = take_fa | (oe > -np.inf)
                 total += np.where(ok, R[ar, j], 0.0)
                 used[ar[ok], j[ok]] = True
         cache[(t, wi)] = total
@@ -236,6 +272,8 @@ def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed:
     bye = np.zeros((sims, T), bool)
     seedpos = np.zeros((sims, T), int)
     divs = league.divisions or {}
+    n_divs = len(set(divs.values()))
+    div_won = np.zeros((sims, T), bool)
     h2h = "H2H" in (league.seeding_rule or "").upper()
     for s in range(sims):
         order = _seed(wins[s], pf[s], teams, n_play, divs, h2h)
@@ -243,6 +281,8 @@ def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed:
             seedpos[s, i] = pos_ + 1
         made[s, order[:n_play]] = True
         bye[s, order[:n_bye]] = True
+        if divs:
+            div_won[s, order[:n_divs]] = True
 
     # Mathematical clinch / elimination (a guarantee, not "happened in every simulation"):
     # clinched if, even losing every remaining game, fewer than the playoff spots' worth of
@@ -268,6 +308,26 @@ def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed:
             if not any(min_w[j] > max_w[i] for j in mates):
                 elim = False
         math_elim[i] = elim
+    # "can't happen" for the top spots: someone already guaranteed more wins than his best case
+    # either wins his own division (no title) or, in the other division, makes sure that
+    # division's winner finishes ahead of him (no #1 seed). Ties stay possible (tiebreakers).
+    no_div, no_first, no_bye = np.zeros(T, bool), np.zeros(T, bool), np.zeros(T, bool)
+    for i in range(T):
+        better = [j for j in range(T) if j != i and min_w[j] > max_w[i]]
+        if divs:
+            no_div[i] = any(divs.get(teams[j]) == divs.get(teams[i]) for j in better)
+            no_first[i] = bool(better)
+            # a bye needs a top-n_bye seed: division winners come first
+            no_bye[i] = no_div[i] and (n_bye <= n_divs or len(better) >= n_bye)
+        else:
+            no_first[i] = bool(better)
+            no_bye[i] = len(better) >= n_bye
+    sure_div = np.array([bool(divs) and all(min_w[i] > max_w[j] for j in range(T)
+                                            if j != i and divs.get(teams[j]) == divs.get(teams[i])) for i in range(T)])
+    sure_first = np.array([all(min_w[i] > max_w[j] for j in range(T) if j != i) for i in range(T)])
+    no_div |= math_elim
+    no_first |= math_elim
+    no_bye |= math_elim
 
     def odds(v, sure_yes, sure_no):
         """Never show 100% or 0% unless it's mathematically certain."""
@@ -279,7 +339,7 @@ def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed:
         return round(v, 4)
 
     out = {"sims": sims, "playoff_teams": n_play, "byes": n_bye, "reg_weeks": league.reg_weeks,
-           "seeding_rule": league.seeding_rule, "divisions": bool(divs), "weeks_left": len(weeks), "teams": {}}
+           "seeding_rule": league.seeding_rule, "divisions": bool(divs), "n_divisions": n_divs, "weeks_left": len(weeks), "teams": {}}
     for t in teams:
         i = idx[t]
         sched = []
@@ -298,8 +358,10 @@ def simulate(league, rows_by_team: dict, plan_week: int, sims: int = SIMS, seed:
         w_final = wins[:, i]
         out["teams"][t] = {
             "playoff_pct": odds(made[:, i].mean(), math_clinch[i], math_elim[i]),
-            "bye_pct": odds(bye[:, i].mean(), False, math_elim[i]) if n_bye else None,
-            "first_pct": odds((seedpos[:, i] == 1).mean(), False, math_elim[i]),
+            "bye_pct": odds(bye[:, i].mean(), False, no_bye[i]) if n_bye else None,
+            "first_pct": odds((seedpos[:, i] == 1).mean(), sure_first[i], no_first[i]),
+            "div_pct": odds(div_won[:, i].mean(), sure_div[i], no_div[i]) if divs else None,
+            "div_clinched": bool(sure_div[i]),
             "last_pct": round(float((seedpos[:, i] == T).mean()), 4),
             "avg_seed": round(float(seedpos[:, i].mean()), 2),
             "proj_wins": round(float(w_final.mean()), 2),
